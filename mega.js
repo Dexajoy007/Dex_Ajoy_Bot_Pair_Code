@@ -4,8 +4,8 @@ import * as mega from 'megajs';
 // NEVER hardcode them here: this file is in a public repo.
 // NOTE: this file is currently not imported anywhere. To use it, run `npm i megajs` first.
 const auth = {
-    email: process.env.MEGA_EMAIL,
-    password: process.env.MEGA_PASSWORD,
+    email: process.env.Mahataa308@gmail.com,
+    password: process.env.Mahataa308,
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/42.0.2311.135 Safari/537.36 Edge/12.246'
 };
 
