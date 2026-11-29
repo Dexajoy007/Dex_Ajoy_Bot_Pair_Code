@@ -1,9 +1,11 @@
 import * as mega from 'megajs';
 
-// Mega authentication credentials
+// Mega authentication credentials - set these as environment variables (Render -> Environment).
+// NEVER hardcode them here: this file is in a public repo.
+// NOTE: this file is currently not imported anywhere. To use it, run `npm i megajs` first.
 const auth = {
-    email: 'ajoymahata65@gmail.com', // Replace with your Mega email
-    password: 'Dexajoy@2000', // Replace with your Mega password
+    email: process.env.MEGA_EMAIL,
+    password: process.env.MEGA_PASSWORD,
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/42.0.2311.135 Safari/537.36 Edge/12.246'
 };
 

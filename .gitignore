@@ -23,8 +23,10 @@ build/
 *.log
 
 # Session files
-
-
+session/
+sessions/
+qr_sessions/
+creds.json
 
 # Temporary files
 tmp/

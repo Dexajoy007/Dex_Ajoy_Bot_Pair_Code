@@ -13,15 +13,14 @@ import {
     fetchLatestBaileysVersion,
     DisconnectReason,
 } from '@whiskeysockets/baileys';
-import pn from 'awesome-phonenumber';
+import * as apn from 'awesome-phonenumber';
 
 const router = express.Router();
 
 // ───────────────────────── CONFIG ─────────────────────────
-// Custom pairing code: exactly 8 characters, A-Z / 0-9.
-// Change it from Render -> Environment -> CUSTOM_PAIR_CODE (no code edit needed).
-const RAW_CUSTOM_CODE = (process.env.CUSTOM_PAIR_CODE || 'DEXAJ007').toUpperCase();
-const CUSTOM_PAIR_CODE = /^[A-Z0-9]{8}$/.test(RAW_CUSTOM_CODE) ? RAW_CUSTOM_CODE : undefined;
+// FIXED pairing code - always DEXAJ007 (WhatsApp shows it as DEXA-J007).
+// Exactly 8 characters (A-Z / 0-9). Intentionally NOT configurable from env, so it can never change by accident.
+const PAIR_CODE = 'DEXAJ007';
 
 // Sessions are stored OUTSIDE the project folder, so express.static can never serve creds.json
 const SESSIONS_ROOT = path.join(os.tmpdir(), 'dexaj-sessions');
@@ -31,6 +30,23 @@ const MAX_RECONNECTS = 5;
 
 // number -> { sock, timer, closed, paired, sent, codeSent, reconnects }
 const activeSessions = new Map();
+
+// Returns the number in E.164 form without '+', or null if invalid.
+// Works with awesome-phonenumber v5+ (parsePhoneNumber) and older versions (default export).
+function normalizeNumber(digits) {
+    try {
+        if (typeof apn.parsePhoneNumber === 'function') {
+            const p = apn.parsePhoneNumber('+' + digits);
+            return p?.valid ? String(p.number.e164).replace('+', '') : null;
+        }
+        const legacy = apn.default;
+        const p = legacy('+' + digits);
+        return p.isValid() ? p.getNumber('e164').replace('+', '') : null;
+    } catch (e) {
+        console.error('Phone validation error:', e);
+        return null;
+    }
+}
 
 function removeFile(FilePath) {
     try {
@@ -70,13 +86,12 @@ router.get('/', async (req, res) => {
         return res.status(400).send({ code: 'Please enter your WhatsApp number with country code (e.g., 919876543210).' });
     }
 
-    const phone = pn('+' + digits);
-    if (!phone.isValid()) {
+    const num = normalizeNumber(digits);
+    if (!num) {
         return res.status(400).send({
             code: 'Invalid phone number. Please enter your full international number (e.g., 15551234567 for US, 919876543210 for India) without + or spaces.',
         });
     }
-    const num = phone.getNumber('e164').replace('+', '');
     const dirs = path.join(SESSIONS_ROOT, num);
 
     // 2) Kill any earlier attempt for the same number (stops duplicate sockets / code regeneration)
@@ -237,25 +252,15 @@ router.get('/', async (req, res) => {
                 await delay(3000); // let the socket settle before requesting the code
 
                 try {
-                    let code;
-                    try {
-                        code = await withTimeout(
-                            dexaj.requestPairingCode(num, CUSTOM_PAIR_CODE),
-                            CODE_TIMEOUT_MS,
-                            'Pairing code request timed out'
-                        );
-                    } catch (customErr) {
-                        if (!CUSTOM_PAIR_CODE) throw customErr;
-                        console.warn('Custom code failed, falling back to a random one:', customErr?.message || customErr);
-                        code = await withTimeout(
-                            dexaj.requestPairingCode(num),
-                            CODE_TIMEOUT_MS,
-                            'Pairing code request timed out'
-                        );
-                    }
+                    let code = await withTimeout(
+                        dexaj.requestPairingCode(num, PAIR_CODE),
+                        CODE_TIMEOUT_MS,
+                        'Pairing code request timed out'
+                    );
 
-                    if (CUSTOM_PAIR_CODE && code !== CUSTOM_PAIR_CODE) {
-                        console.warn('⚠️ Baileys returned a random code - your Baileys version may not support custom codes. Update @whiskeysockets/baileys.');
+                    if (code !== PAIR_CODE) {
+                        // Only happens with an old Baileys that ignores custom codes. Show the real code so pairing still works.
+                        console.warn('⚠️ Baileys returned a different code - update @whiskeysockets/baileys to ^6.7.21 or newer.');
                     }
 
                     code = code?.match(/.{1,4}/g)?.join('-') || code;
