@@ -23,7 +23,14 @@ import('events').then(events => {
 // Middleware
 app.use(bodyParser.json());
 app.use(bodyParser.urlencoded({ extended: true }));
-app.use(express.static(__dirname));
+
+// Never serve node_modules (and block dotfiles like .env)
+app.use('/node_modules', (req, res) => res.status(404).end());
+app.use(express.static(__dirname, { dotfiles: 'deny' }));
+
+// Health check - ping this URL every 5-10 min (UptimeRobot / cron-job.org)
+// so the free Render server doesn't go to sleep
+app.get('/health', (req, res) => res.send('ok'));
 
 // Routes
 app.get('/', (req, res) => {
