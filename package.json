@@ -1,6 +1,6 @@
 {
   "name": "DEX-AJ-BOT",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "DEX AJOY - WhatsApp Pair Code Generator",
   "main": "index.js",
   "type": "module",
@@ -9,14 +9,14 @@
   },
   "scripts": {
     "start": "node index.js",
-    "build": "echo 'No build step required'"
+    "build": "echo 'No build step required'",
+    "test": "node test/run.mjs"
   },
   "author": "Mr Ajoy Hacker",
   "license": "ISC",
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.21",
     "awesome-phonenumber": "7.2.0",
-    "body-parser": "^1.20.3",
+    "dexbaileys": "^1.8.0",
     "express": "^4.21.2",
     "pino": "9.5.0",
     "qrcode": "^1.5.4"

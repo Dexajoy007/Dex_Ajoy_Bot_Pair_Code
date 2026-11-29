@@ -23,7 +23,7 @@
     }
 
     body {
-      font-family: 'Inter', sans-serif;
+      font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
       background: var(--background-color);
       color: var(--text-color);
       min-height: 100vh;
@@ -290,6 +290,32 @@
       100% { transform: rotate(360deg); }
     }
 
+    .steps {
+      font-size: 13px;
+      color: rgba(0, 0, 0, 0.7);
+      line-height: 1.6;
+      margin-bottom: 16px;
+    }
+
+    .status-box {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      font-size: 14px;
+      font-weight: 500;
+      margin-bottom: 16px;
+      border: 1.5px solid var(--border-color);
+      background: var(--hover-color);
+      text-align: center;
+    }
+    .status-box.ok { color: #0a7d32; border-color: #0a7d32; background: #eefaf1; }
+    .status-box.bad { color: #e74c3c; border-color: #e74c3c; background: #fdf0ee; }
+
+    .generate-btn:disabled { opacity: 0.6; cursor: not-allowed; transform: none; }
+
     .footer {
       text-align: center;
       margin-top: 20px;
@@ -346,7 +372,7 @@
 
     <div class="input-group" id="inputGroup">
       <label class="input-label">Enter your WhatsApp number with country code</label>
-      <input type="text" id="mobileNumber" class="input-field" placeholder="+917023951514" pattern="[+][0-9]{10,}" title="Please enter country code starting with + followed by number">
+      <input type="text" id="mobileNumber" class="input-field" placeholder="+917023951514" inputmode="tel" autocomplete="tel" maxlength="20" title="Country code followed by number">
     </div>
 
     <button class="generate-btn" id="submit">
@@ -355,6 +381,12 @@
 
     <div class="loading" id="loading">
       <i class="fas fa-spinner"></i>
+    </div>
+
+    <div class="steps" id="pairSteps">
+      1. Enter your number and tap Generate<br>
+      2. WhatsApp &gt; Linked Devices &gt; Link a device<br>
+      3. Tap "Link with phone number instead" and type the code
     </div>
 
     <div class="code-display" id="codeDisplay">
@@ -368,7 +400,13 @@
       </div>
     </div>
 
-    <button class="copy-btn" id="copy" onclick="copyCode()">
+    <div class="status-box" id="statusBox"></div>
+
+    <button class="copy-btn" id="retry" style="display:none">
+      <i class="fas fa-rotate-right"></i> Generate New QR
+    </button>
+
+    <button class="copy-btn" id="copy" onclick="copyCode()" style="display:none">
       <i class="fas fa-copy"></i> Copy Code
     </button>
 
@@ -377,17 +415,159 @@
     </div>
   </div>
 
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/axios/1.0.0-alpha.1/axios.min.js"></script>
   <script>
     let currentMode = 'pair';
+    let pollTimer = null;
+    let tickTimer = null;
+    let runId = 0;       // every new request gets a number, older answers are ignored
+    let plainCode = '';
+
+    const $ = (id) => document.getElementById(id);
 
     // Escape text before putting it into innerHTML
     function esc(t) {
       return String(t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     }
-    // Prefer the message sent by the server (e.g. "Invalid phone number...")
-    function errMsg(error, fallback) {
-      return esc((error && error.response && error.response.data && error.response.data.code) || fallback);
+
+    async function getJSON(url) {
+      const r = await fetch(url, { cache: 'no-store' });
+      let data = {};
+      try { data = await r.json(); } catch (e) { /* not json */ }
+      return { ok: r.ok, status: r.status, data };
+    }
+
+    function showError(msg) {
+      $('codeDisplay').innerHTML = '<div class="error-message"><i class="fas fa-exclamation-circle"></i> ' + esc(msg) + '</div>';
+      $('codeDisplay').style.display = 'flex';
+      $('qrDisplay').style.display = 'none';
+    }
+
+    function setStatus(kind, msg) {
+      const box = $('statusBox');
+      if (!msg) { box.style.display = 'none'; return; }
+      const icon = kind === 'ok' ? 'fa-check-circle' : kind === 'bad' ? 'fa-exclamation-circle' : 'fa-circle-notch fa-spin';
+      box.className = 'status-box ' + kind;
+      box.innerHTML = '<i class="fas ' + icon + '"></i> <span>' + esc(msg) + '</span>';
+      box.style.display = 'flex';
+    }
+
+    function stopWatching() {
+      clearInterval(pollTimer);
+      clearInterval(tickTimer);
+      pollTimer = tickTimer = null;
+    }
+
+    function setBusy(busy) {
+      $('loading').style.display = busy ? 'block' : 'none';
+      $('submit').disabled = busy;
+    }
+
+    function resetView() {
+      stopWatching();
+      plainCode = '';
+      setStatus('', '');
+      $('codeDisplay').innerHTML = 'Your pair code will appear here';
+      $('codeDisplay').style.display = 'flex';
+      $('qrDisplay').style.display = 'none';
+      $('copy').style.display = 'none';
+      $('retry').style.display = 'none';
+    }
+
+    // Ask the server every 3s: is the device linked yet? (also brings the fresh QR when WhatsApp rotates it)
+    function watch(mode, id, seconds, myRun) {
+      let left = seconds;
+      let waitingText = mode === 'pair' ? 'Waiting for you to enter the code' : 'Waiting for you to scan';
+      let state = 'waiting';
+      const paint = () => {
+        if (state === 'waiting') setStatus('wait', waitingText + ' (' + Math.max(0, left) + 's left)');
+      };
+      paint();
+      tickTimer = setInterval(() => { left--; paint(); }, 1000);
+
+      pollTimer = setInterval(async () => {
+        let r;
+        try { r = await getJSON('/' + mode + '/status?id=' + encodeURIComponent(id)); } catch (e) { return; }
+        if (myRun !== runId) return;
+        const s = r.data || {};
+        if (typeof s.expiresIn === 'number' && s.status === 'waiting') left = s.expiresIn;
+
+        if (mode === 'qr' && s.qr && $('qrImage').src !== s.qr) $('qrImage').src = s.qr;
+
+        if (s.status === 'linking') {
+          state = 'linking';
+          setStatus('wait', s.message || 'Linking...');
+        } else if (s.status === 'done') {
+          stopWatching();
+          setStatus('ok', s.message || 'Linked! Check your WhatsApp for creds.json');
+          $('qrDisplay').style.display = 'none';
+          $('codeDisplay').style.display = 'flex';
+          $('codeDisplay').innerHTML = '<div class="success-message"><i class="fas fa-check-circle"></i> Linked successfully</div>';
+          $('copy').style.display = 'none';
+        } else if (s.status === 'failed' || s.status === 'expired' || s.status === 'gone' || r.status === 404) {
+          stopWatching();
+          setStatus('bad', s.message || 'Expired. Please generate again.');
+          $('qrDisplay').style.display = 'none';
+          $('copy').style.display = 'none';
+          if (mode === 'qr') $('retry').style.display = 'flex';
+        }
+      }, 3000);
+    }
+
+    async function generateQRCode() {
+      const myRun = ++runId;
+      resetView();
+      $('codeDisplay').innerHTML = '';
+      setBusy(true);
+      try {
+        const r = await getJSON('/qr');
+        if (myRun !== runId) return;
+        if (r.ok && r.data.qr) {
+          $('qrImage').src = r.data.qr;
+          $('qrInstructions').innerHTML = (r.data.instructions || []).map(esc).join('<br>');
+          $('qrDisplay').style.display = 'block';
+          $('codeDisplay').style.display = 'none';
+          watch('qr', r.data.id, r.data.expiresIn || 120, myRun);
+        } else {
+          showError(r.data.code || 'Failed to generate QR code');
+          $('retry').style.display = 'flex';
+        }
+      } catch (error) {
+        if (myRun !== runId) return;
+        showError('Error generating QR code. Please try again.');
+        $('retry').style.display = 'flex';
+      } finally {
+        if (myRun === runId) setBusy(false);
+      }
+    }
+
+    async function generatePairCode() {
+      const number = $('mobileNumber').value.replace(/[^0-9]/g, '');
+      if (number.length < 7) {
+        resetView();
+        showError('Please enter your WhatsApp number with country code');
+        return;
+      }
+      const myRun = ++runId;
+      resetView();
+      $('codeDisplay').innerHTML = '';
+      setBusy(true);
+      try {
+        const r = await getJSON('/pair?number=' + number);
+        if (myRun !== runId) return;
+        if (r.ok && r.data.code) {
+          plainCode = String(r.data.code).replace(/-/g, '');
+          $('codeDisplay').innerHTML = '<div class="success-message"><i class="fas fa-check-circle"></i> CODE: ' + esc(r.data.code) + '</div>';
+          $('copy').style.display = 'flex';
+          watch('pair', r.data.id, r.data.expiresIn || 180, myRun);
+        } else {
+          showError(r.data.code || 'Service Unavailable');
+        }
+      } catch (error) {
+        if (myRun !== runId) return;
+        showError('Error generating code. Please try again.');
+      } finally {
+        if (myRun === runId) setBusy(false);
+      }
     }
 
     // Toggle functionality
@@ -396,115 +576,54 @@
         const mode = this.dataset.mode;
         if (mode === currentMode) return;
 
-        // Update active state
         document.querySelectorAll('.toggle-option').forEach(opt => opt.classList.remove('active'));
         this.classList.add('active');
-
-        // Update mode
         currentMode = mode;
+        runId++;          // drop any answer still on the way for the other mode
+        setBusy(false);
+        resetView();
 
-        // Update button and input visibility
-        const submitBtn = document.getElementById('submit');
-        const inputGroup = document.getElementById('inputGroup');
-        
         if (mode === 'pair') {
-          submitBtn.innerHTML = '<i class="fas fa-key"></i> Generate Pair Code';
-          submitBtn.classList.remove('hidden');
-          inputGroup.classList.remove('hidden');
+          $('submit').classList.remove('hidden');
+          $('inputGroup').classList.remove('hidden');
+          $('pairSteps').style.display = 'block';
         } else {
-          submitBtn.classList.add('hidden');
-          inputGroup.classList.add('hidden');
-          // Auto-generate QR code when QR mode is selected
-          generateQRCode();
+          $('submit').classList.add('hidden');
+          $('inputGroup').classList.add('hidden');
+          $('pairSteps').style.display = 'none';
+          generateQRCode();   // auto-generate when QR mode is selected
         }
-
-        // Clear displays
-        document.getElementById('codeDisplay').innerHTML = 'Your pair code will appear here';
-        document.getElementById('qrDisplay').style.display = 'none';
-        document.getElementById('codeDisplay').style.display = 'flex';
       });
     });
 
-    async function generateQRCode() {
-      const codeDisplay = document.getElementById("codeDisplay");
-      const qrDisplay = document.getElementById("qrDisplay");
-      const loadingSpinner = document.getElementById("loading");
+    $('submit').addEventListener('click', (e) => { e.preventDefault(); generatePairCode(); });
+    $('mobileNumber').addEventListener('keydown', (e) => { if (e.key === 'Enter') generatePairCode(); });
+    $('retry').addEventListener('click', generateQRCode);
 
-      loadingSpinner.style.display = "block";
-      codeDisplay.innerHTML = '';
-      qrDisplay.style.display = 'none';
-
-      try {
-        const response = await axios('/qr');
-        
-        if (response.data.qr) {
-          document.getElementById('qrImage').src = response.data.qr;
-          document.getElementById('qrInstructions').innerHTML = response.data.instructions.join('<br>');
-          qrDisplay.style.display = 'block';
-          codeDisplay.style.display = 'none';
-        } else {
-          codeDisplay.innerHTML = '<div class="error-message"><i class="fas fa-exclamation-circle"></i> Failed to generate QR code</div>';
-          codeDisplay.style.display = 'flex';
-        }
-      } catch (error) {
-        console.error("Error generating QR code:", error);
-        codeDisplay.innerHTML = '<div class="error-message"><i class="fas fa-exclamation-circle"></i> ' + errMsg(error, 'Error generating QR code. Please try again.') + '</div>';
-        codeDisplay.style.display = 'flex';
-      } finally {
-        loadingSpinner.style.display = "none";
-      }
-    }
-
-    document.getElementById("submit").addEventListener("click", async (e) => {
-      e.preventDefault();
-      
-      const mobileNumberInput = document.getElementById("mobileNumber");
-      const codeDisplay = document.getElementById("codeDisplay");
-      const qrDisplay = document.getElementById("qrDisplay");
-      const loadingSpinner = document.getElementById("loading");
-
-      const mobileNumber = mobileNumberInput.value.trim();
-      if (!mobileNumber) {
-        codeDisplay.innerHTML = '<div class="error-message"><i class="fas fa-exclamation-circle"></i> Please enter your WhatsApp number</div>';
-        return;
-      }
-
-      loadingSpinner.style.display = "block";
-      codeDisplay.innerHTML = '';
-      qrDisplay.style.display = 'none';
-
-      try {
-        const response = await axios(`/pair?number=${mobileNumber.replace(/[^0-9]/g, "")}`);
-        
-        const code = response.data.code || "Service Unavailable";
-        if (code === "Service Unavailable") {
-          codeDisplay.innerHTML = '<div class="error-message"><i class="fas fa-exclamation-circle"></i> Service Unavailable</div>';
-        } else {
-          codeDisplay.innerHTML = `<div class="success-message"><i class="fas fa-check-circle"></i> CODE: ${esc(code)}</div>`;
-        }
-        codeDisplay.style.display = 'flex';
-      } catch (error) {
-        console.error("Error generating code:", error);
-        codeDisplay.innerHTML = '<div class="error-message"><i class="fas fa-exclamation-circle"></i> ' + errMsg(error, 'Error generating code. Please try again.') + '</div>';
-        codeDisplay.style.display = 'flex';
-      } finally {
-        loadingSpinner.style.display = "none";
-      }
-    });
     function copyCode() {
-      const codeDisplay = document.getElementById("codeDisplay").innerText;
-      const code = codeDisplay.replace('CODE: ', '');
-      navigator.clipboard.writeText(code).then(() => {
-        const copyBtn = document.getElementById("copy");
+      if (!plainCode) return;
+      const done = () => {
+        const copyBtn = $('copy');
         const originalText = copyBtn.innerHTML;
         copyBtn.innerHTML = '<i class="fas fa-check"></i> Copied!';
-        setTimeout(() => {
-          copyBtn.innerHTML = originalText;
-        }, 2000);
-      }).catch(err => {
-        console.error("Failed to copy text: ", err);
-      });
+        setTimeout(() => { copyBtn.innerHTML = originalText; }, 2000);
+      };
+      const fallback = () => {
+        const ta = document.createElement('textarea');
+        ta.value = plainCode;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); done(); } catch (e) { /* ignore */ }
+        ta.remove();
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(plainCode).then(done).catch(fallback);
+      } else {
+        fallback();
+      }
     }
+
+    resetView();
   </script>
 </body>
 </html>

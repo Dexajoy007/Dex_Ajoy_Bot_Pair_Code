@@ -1,74 +1,73 @@
 import express from 'express';
-import bodyParser from 'body-parser';
 import { fileURLToPath } from 'url';
 import path from 'path';
+import { EventEmitter } from 'events';
 
-// Importing the modules
 import pairRouter from './pair.js';
 import qrRouter from './qr.js';
+import { stats, shutdownAll } from './lib/linker.js';
+
+EventEmitter.defaultMaxListeners = 500;
 
 const app = express();
-
-// Resolve the current directory path in ES modules
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 8000;
 
-import('events').then(events => {
-    events.EventEmitter.defaultMaxListeners = 500;
-});
-
+app.disable('x-powered-by');
 // Render runs behind a proxy -> needed to see the real visitor IP (used by the rate limiter)
 app.set('trust proxy', 1);
 
-// Simple in-memory rate limiter (stops spam / WhatsApp "too many attempts" blocks)
-function rateLimit({ windowMs, max }) {
-    const hits = new Map();
-    setInterval(() => {
-        const now = Date.now();
-        for (const [ip, times] of hits) {
-            const keep = times.filter((t) => now - t < windowMs);
-            if (keep.length) hits.set(ip, keep);
-            else hits.delete(ip);
-        }
-    }, windowMs).unref();
+app.use(express.json({ limit: '10kb' }));
+app.use(express.urlencoded({ extended: true, limit: '10kb' }));
 
-    return (req, res, next) => {
-        const now = Date.now();
-        const times = (hits.get(req.ip) || []).filter((t) => now - t < windowMs);
-        if (times.length >= max) {
-            return res.status(429).send({ code: 'Too many attempts. Please wait a few minutes and try again.' });
-        }
-        times.push(now);
-        hits.set(req.ip, times);
-        next();
-    };
-}
-
-// Middleware
-app.use(bodyParser.json());
-app.use(bodyParser.urlencoded({ extended: true }));
-
-// SECURITY: the old code did express.static(__dirname), which made EVERY file of the project
-// downloadable (e.g. /mega.js with the Mega password). pair.html uses no local assets,
-// so we only serve that one page.
+// SECURITY: never use express.static(__dirname) here - it would make every project file
+// downloadable. pair.html uses no local assets, so only that one page is served.
 
 // Health check - ping this URL every 5-10 min (UptimeRobot / cron-job.org)
 // so the free Render server doesn't go to sleep
 app.get('/health', (req, res) => res.send('ok'));
+app.get('/stats', (req, res) => res.send({ ok: true, uptime: Math.round(process.uptime()), ...stats() }));
 
-// Routes
 app.get('/', (req, res) => {
     res.sendFile(path.join(__dirname, 'pair.html'));
 });
 
-const limiter = rateLimit({ windowMs: 10 * 60 * 1000, max: 8 });
-app.use('/pair', limiter, pairRouter);
-app.use('/qr', limiter, qrRouter);
+app.use('/pair', pairRouter);
+app.use('/qr', qrRouter);
 
-app.listen(PORT, () => {
+app.use((req, res) => res.status(404).send({ code: 'Not found' }));
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+    console.error('Request error:', err?.message || err);
+    if (!res.headersSent) res.status(500).send({ code: 'Service Unavailable' });
+});
+
+// Keep the server alive on known harmless socket errors (registered ONCE here, not in every route file)
+const IGNORABLE = [
+    'conflict', 'not-authorized', 'Socket connection timeout', 'rate-overlimit', 'Connection Closed',
+    'Timed Out', 'Value not found', 'Stream Errored', 'statusCode: 515', 'statusCode: 503',
+];
+process.on('uncaughtException', (err) => {
+    if (IGNORABLE.some((s) => String(err).includes(s))) return;
+    console.log('Caught exception: ', err);
+});
+process.on('unhandledRejection', (reason) => {
+    if (IGNORABLE.some((s) => String(reason).includes(s))) return;
+    console.log('Unhandled rejection: ', reason);
+});
+
+const server = app.listen(PORT, () => {
     console.log(`YoutTube: @DEX-BOT-AJOY\n\nGitHub: @DEX-BOT-AJOY\n\nServer running on http://localhost:${PORT}`);
 });
 
+// Render sends SIGTERM on every redeploy - close sockets and temp sessions cleanly
+for (const sig of ['SIGTERM', 'SIGINT']) {
+    process.on(sig, () => {
+        shutdownAll();
+        server.close(() => process.exit(0));
+        setTimeout(() => process.exit(0), 3000).unref();
+    });
+}
+
+export { server };
 export default app;
